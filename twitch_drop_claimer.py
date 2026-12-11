@@ -13,10 +13,8 @@ Run:  pythonw twitch_drop_claimer.py   (or double-click Start.bat)
 Only the Python standard library is used.
 """
 
-import base64
 import os
 import queue
-import subprocess
 import sys
 import threading
 import traceback
@@ -30,6 +28,7 @@ from twitch_api import (
     game_slug, load_settings, save_json,
 )
 from miner import CACHE_FILE, CampaignStore, Discovery, Miner, fmt_minutes
+import updater
 from doki_theme import (
     ASSETS, MASCOT_H, MASCOT_W, PALETTES, DotCanvas, MenuButton, Sidebar, download_fonts, load_private_fonts,
     make_fonts, missing_fonts, refresh_fonts,
@@ -46,7 +45,7 @@ APP_ID = "Moni.TwitchDropMiner"  # taskbar identity; must match the desktop shor
 FILTERS = ["All campaigns", "Queued drops", "Streamer drops", "Picked games", "Available to mine",
            "Ready to claim", "Completed"]
 STATE_COLORS = {
-    "Mining": "accent", "Ready to claim": "success", "Queued": "fg", "Available": "muted", "Offline": "muted", "Not started": "muted",
+    "Mining": "accent", "Ready to claim": "success", "Queued": "fg", "Available": "muted", "Offline": "muted",
     "Not progressing": "warn", "Account not linked": "danger", "Upcoming": "muted", "Completed": "success",
     "Ended": "muted",
 }
@@ -110,7 +109,7 @@ def schedule_removal(paths, wait_pids):
     """Delete `paths` (files / folders) and the app's shortcuts once `wait_pids` have exited. A running
     program can't delete its own .exe or files it still has open, so a hidden PowerShell does it a moment
     after the app has closed."""
-    quoted = ", ".join("'" + p.replace("'", "''") + "'" for p in paths)
+    quoted = ", ".join(updater.ps_quote(p) for p in paths)
     script = "\n".join([
         "$ErrorActionPreference = 'SilentlyContinue'",
         f"foreach ($id in @({', '.join(str(int(p)) for p in wait_pids)})) {{ Wait-Process -Id $id -Timeout 60 }}",
@@ -123,16 +122,7 @@ def schedule_removal(paths, wait_pids):
         "    Start-Sleep -Milliseconds 500",
         "}",
     ])
-    shell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0",
-                         "powershell.exe")
-    args = [shell if os.path.exists(shell) else "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
-            "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand",
-            base64.b64encode(script.encode("utf-16-le")).decode()]
-    flags = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-    try:  # + CREATE_BREAKAWAY_FROM_JOB, so closing the app can't take the clean-up with it
-        return subprocess.Popen(args, creationflags=flags | 0x01000000, close_fds=True)
-    except OSError:
-        return subprocess.Popen(args, creationflags=flags, close_fds=True)
+    return updater.hidden_powershell(script)
 
 
 def set_app_id():
@@ -402,7 +392,8 @@ class App(tk.Tk):
     store = property(lambda self: self.view.store if self.view and self.view.state == "ready" else None)
     miner = property(lambda self: self.view.miner if self.view else None)
     scanning = property(lambda self: bool(self.view and self.view.scanning))
-    def __init__(self, autostart=False):
+    def __init__(self, autostart=False, args=()):
+        args = list(args)
         load_private_fonts()
         set_app_id()
         super().__init__()
@@ -421,6 +412,7 @@ class App(tk.Tk):
         self.mining = False          # Start mining pressed (applies to every account ticked "Mine")
         self.login_cancel = threading.Event()
         self.closing = threading.Event()   # set on exit; background retry loops watch it
+        self.resume_mining = "--resume-mining" in args  # reopened by an update while it was mining
         self._beats = 0
         self._mem_warned = False
         self.cards = {}
@@ -465,6 +457,7 @@ class App(tk.Tk):
         if autostart and self.settings.get("start_minimized"):
             self.iconify()
         self.after(150, self._restore_account)
+        self._after_update(args)
         if missing_fonts():
             self._bg(self._fetch_fonts)
 
@@ -769,15 +762,22 @@ class App(tk.Tk):
         link.pack(anchor="w", pady=(6, 0))
         link.bind("<Button-1>", lambda e: webbrowser.open(DROPS_PAGE_URL))
         ttk.Label(help_, text=f"Settings file: {SETTINGS_FILE}", style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
-        ttk.Label(help_, text=f"Doki Twitch Miner v{APP_VERSION}", style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
 
-        # Top of the right-hand column, above Monika (the left column is full at the minimum window size).
-        outer, rm = self.panel(pg, "Uninstall")
-        outer.grid(row=0, column=1, rowspan=2, sticky="new", padx=(10, PAD), pady=(PAD, 10))
-        ttk.Label(rm, text="Signs the miner out of your Twitch accounts, takes it off Windows startup and deletes "
-                           "its settings, saved logins, shortcuts and the program itself.",
+        # The right-hand column, above Monika (the left column is full at the minimum window size). One panel
+        # spanning all rows, so it never stretches the left column's rows, however long the update status gets.
+        outer, side = self.panel(pg, "Updates")
+        outer.grid(row=0, column=1, rowspan=4, sticky="new", padx=(10, PAD), pady=(PAD, 10))
+        self.update_var = tk.StringVar(value=f"You have Doki Twitch Miner v{APP_VERSION}.")
+        ttk.Label(side, textvariable=self.update_var, style="Muted.TLabel", wraplength=MASCOT_W - 40,
+                  justify="left").pack(anchor="w")
+        self.update_btn = ttk.Button(side, text="Check for updates", command=self.on_check_updates)
+        self.update_btn.pack(anchor="w", pady=(8, 0))
+
+        ttk.Label(side, text="Uninstall", style="PanelTitle.TLabel").pack(anchor="w", pady=(16, 6))
+        ttk.Label(side, text="Signs the miner out of your Twitch accounts, takes it off Windows startup and deletes "
+                             "its settings, saved logins, shortcuts and the program itself.",
                   style="Muted.TLabel", wraplength=MASCOT_W - 40, justify="left").pack(anchor="w")
-        self.uninstall_btn = ttk.Button(rm, text="Uninstall...", command=self.on_uninstall)
+        self.uninstall_btn = ttk.Button(side, text="Uninstall...", command=self.on_uninstall)
         self.uninstall_btn.pack(anchor="w", pady=(8, 0))
         return pg
 
@@ -1232,7 +1232,7 @@ class App(tk.Tk):
     # Accounts (every saved account gets a session; the UI views one of them)
     # ======================================================================
     def _restore_account(self):
-        self.mining = bool(self.settings.get("auto_mine_on_launch"))
+        self.mining = bool(self.settings.get("auto_mine_on_launch")) or self.resume_mining
         for account in self.accounts.accounts:
             self._add_session(account)
         if not self.sessions:
@@ -1689,7 +1689,7 @@ class App(tk.Tk):
     # -- Drop queue -------------------------------------------------------------
     QUEUE_COLORS = {"Mining": "accent", "Live": "accent", "Offline": "muted", "Claimed": "success",
                     "Ready to claim": "success",
-                    "Expired": "muted", "Not found": "muted", "Not linked": "danger", "Not started": "muted",
+                    "Expired": "muted", "Not found": "muted", "Not linked": "danger",
                     "": "muted"}
 
     def _queue_rows_now(self):
@@ -1979,6 +1979,113 @@ class App(tk.Tk):
                             "few seconds later.\n\n" + "\n\n".join(notes))
         self.on_close()
 
+    # -- Updates -----------------------------------------------------------------
+    def on_check_updates(self):
+        """Settings > Check for updates: ask GitHub for the latest release."""
+        self.update_btn.state(["disabled"])
+        self.update_var.set("Checking GitHub for a newer version...")
+
+        def check():
+            try:
+                self.emit("update_checked", updater.latest_release(), None)
+            except updater.UpdateError as e:
+                self.emit("update_checked", None, str(e))
+        self._bg(check)
+
+    def _update_idle(self, text):
+        self.update_var.set(text)
+        self.update_btn.state(["!disabled"])
+
+    def _ui_update_checked(self, release, error):
+        if error:
+            self._update_idle(f"Couldn't check for updates: {error}.")
+            return
+        new = release["version"]
+        if not updater.is_newer(new):
+            self._update_idle(f"You have v{APP_VERSION}, the latest version ♥")
+            return
+        exe = program_file()
+        if not exe or not release["asset"]:
+            self._update_idle(f"v{new} is out (you have v{APP_VERSION}).")
+            why = ("This copy runs from source code, so update its folder (e.g. git pull) or switch to the .exe."
+                   if not exe else "This release can't be installed from inside the app.")
+            if messagebox.askyesno("Update available", f"Doki Twitch Miner v{new} is out (you have v{APP_VERSION})."
+                                                       f"\n\n{why}\n\nOpen the download page?"):
+                webbrowser.open(release["page"])
+            return
+        notes = updater.short_notes(release["notes"])
+        if not messagebox.askyesno(
+                "Update available",
+                f"Doki Twitch Miner v{new} is out (you have v{APP_VERSION}).\n\n"
+                + (f"What's new:\n{notes}\n\n" if notes else "")
+                + f"Install it now? The miner downloads it ({release['asset']['size'] / 2**20:.0f} MB), closes, "
+                  "swaps in the new version and opens again"
+                + (", then carries on mining" if self.mining else "")
+                + ". Your settings, logins and drop queue are kept."):
+            self._update_idle(f"v{new} is out - click Check for updates to install it.")
+            return
+        self.update_var.set(f"Downloading v{new}...")
+        self.log(f"Downloading the update to v{new}...")
+        dest = exe + ".update"
+
+        def fetch():
+            shown = [-1]
+
+            def progress(done, total):
+                pct = 100 * done // total
+                if pct // 5 != shown[0] // 5:  # every 5 %
+                    shown[0] = pct
+                    self.emit("update_progress", new, pct)
+            try:
+                updater.download(release["asset"], dest, progress, self.closing)
+            except updater.UpdateError as e:
+                self.emit("update_failed", new, str(e), release["page"])
+                return
+            self.emit("update_ready", new, dest, exe)
+        self._bg(fetch)
+
+    def _ui_update_progress(self, new, pct):
+        self.update_var.set(f"Downloading v{new}... {pct}%")
+
+    def _ui_update_failed(self, new, error, page):
+        self._update_idle(f"Couldn't update to v{new}: {error}.")
+        self.log(f"Couldn't update to v{new}: {error}")
+        if messagebox.askyesno("Update failed", f"Couldn't update to v{new}:\n{error}.\n\n"
+                                                "Open the download page to get it yourself?"):
+            webbrowser.open(page)
+
+    def _ui_update_ready(self, new, dest, exe):
+        """Downloaded and checked: close, and let the helper swap the .exe and open the new version."""
+        try:
+            # A one-file .exe runs as two processes; both must be gone before its file can be replaced.
+            updater.schedule_install(dest, exe, [os.getpid(), os.getppid()], resume_mining=self.mining)
+        except OSError as e:
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+            self._ui_update_failed(new, f"couldn't start the installer ({e})", updater.RELEASES_PAGE)
+            return
+        self._file_log(f"Updating from v{APP_VERSION} to v{new}")
+        self.on_close()
+
+    def _after_update(self, args):
+        """Opened by the updater: say how it went."""
+        if "--updated-from" in args:
+            i = args.index("--updated-from")
+            old = args[i + 1] if i + 1 < len(args) else "?"
+            self.update_var.set(f"Updated from v{old} to v{APP_VERSION} ♥")
+            self.log(f"Updated from v{old} to v{APP_VERSION} ♥")
+            self._file_log(f"Updated from v{old}")
+        elif "--update-failed" in args:
+            self.update_var.set(f"The update wasn't installed - you still have v{APP_VERSION}.")
+            self._file_log("Update not installed")
+            self.after(500, lambda: messagebox.showwarning(
+                "Update not installed",
+                "The new version couldn't replace this one: the file stayed in use, or antivirus blocked it. "
+                f"You still have v{APP_VERSION}.\n\nTry Settings > Check for updates again, or download it "
+                f"yourself:\n{updater.RELEASES_PAGE}"))
+
     def on_toggle_unselected(self):
         """Turning on "mine games I haven't picked" needs a yes - it's easy to tick by accident."""
         on = bool(self.unselected_var.get())
@@ -2032,4 +2139,4 @@ if __name__ == "__main__":
     if already_running():
         focus_existing_window()
         sys.exit(0)
-    App(autostart="--autostart" in sys.argv).mainloop()
+    App(autostart="--autostart" in sys.argv, args=sys.argv[1:]).mainloop()

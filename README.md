@@ -17,8 +17,9 @@ background (no video is downloaded). It can mine on several Twitch accounts at o
   the miner moves down the queue, and switches back as soon as a higher one comes online.
 - **Streamer drops first**: channel-specific drops (e.g. Rust's streamer drops) are mined
   before general drops. General drops keep progressing on streamer channels anyway.
-- **Rust streamer drops** are read from [twitch.facepunch.com](https://twitch.facepunch.com/),
-  so you can queue a streamer's drop even while they're offline.
+- **Rust streamer and team drops** are read from [twitch.facepunch.com](https://twitch.facepunch.com/),
+  so you can queue a streamer's drop even while they're offline. Team drops can be earned on
+  any streamer in the team.
 - **Multiple accounts at once**: tick "Mine" on as many accounts as you like. They share one
   campaign scan but keep their own progress and claims.
 - **Auto-claim per account**: untick an account's **Claim** box to collect its finished drops
@@ -28,6 +29,7 @@ background (no video is downloaded). It can mine on several Twitch accounts at o
   campaigns for your games are mined automatically.
 - **Two themes**: *Doki Doki* (pink polka dots) and *Just Monika* (her starry space room).
 - **Optional start with Windows**, minimized, mining straight away.
+- **Updates itself**: **Settings → Check for updates** installs the latest release in a few seconds.
 
 ![Campaigns page with the drop queue](docs/screenshot-campaigns.png)
 
@@ -64,7 +66,7 @@ Make sure each game's account is linked on
 | A campaign shows *Not progressing* | No progress for 8 minutes, usually because the game account isn't linked. Link it, then click **Refresh campaigns**. |
 | It's mining games I didn't pick | That's the **Also mine games I haven't picked** option (Settings → Mining). Untick it and the miner only mines your queue and picked games, and waits when they have nothing left. |
 | It says *Nothing to mine right now*, but a campaign for your game is running | Some general campaigns (e.g. Twitch Rivals events) are only listed on a few channels, though every drops-enabled stream of the game counts. Since v1.0.8 the miner watches any of those streams for them. Otherwise check that the game is picked or one of its drops is queued, then click **Refresh campaigns**. |
-| A streamer drop shows *Not started* | The streamer is live, but Twitch hasn't switched their drop on yet. It's retried on every rescan. |
+| A Rust drop is called *"... (team drop)"* or *"... (streamer drop)"* | It's listed on twitch.facepunch.com, but Twitch hasn't shown its campaign yet. Twitch never lists team drops on the team's channels, so the miner watches one of the team's live streamers. Within a few minutes the drop appears in your Twitch inventory and takes its real name. The name before that is guessed from the website, so it can differ slightly. If Twitch counts no watch time within 8 minutes, the drop is tried again an hour later. |
 | Where are my settings? | `%APPDATA%\TwitchDropClaimer\` (settings, saved logins, downloaded fonts). |
 | Something went wrong and I want to report it | Attach `%APPDATA%\TwitchDropClaimer\miner.log`. It records what the console showed, plus a health line every 5 minutes (memory, handles, cache size). It stays around 1 MB and contains no passwords or login tokens. |
 
@@ -88,9 +90,27 @@ A browser that still plays Twitch video doesn't rule out a DNS block: browsers o
 Quick checks in PowerShell: `Resolve-DnsName usher.ttvnw.net` (fails = DNS block) and
 `Test-NetConnection usher.ttvnw.net -Port 443` (`TcpTestSucceeded : False` = firewall / VPN block).
 
+## Updating
+
+Open **Settings** and click **Check for updates** (top right). If there's a newer release, the miner shows
+what's new. Say yes and it:
+
+- downloads the new `DokiTwitchMiner.exe` from this repo's releases and checks it against the SHA-256
+  checksum GitHub publishes for it,
+- closes, puts the new version in place of the old one (same folder and name, so startup and shortcuts
+  keep working) and opens again, mining again if it was mining.
+
+Your settings, logins and drop queue are kept. If the old file can't be replaced (still in use, or antivirus
+blocked it), the old version opens again and says so. If the miner sits in a folder Windows won't let it
+write to (like `Program Files`), move it somewhere of your own, such as your Desktop.
+
+**Versions before v1.0.9** don't have the button: update those once by hand. Close the miner, download the new
+`DokiTwitchMiner.exe` from [Releases](../../releases) and put it in place of the old file. If you run it from
+source, update the folder instead (e.g. `git pull`).
+
 ## Uninstall
 
-Open **Settings** and click **Uninstall...** (top right). The miner then:
+Open **Settings** and click **Uninstall...** (top right, under Updates). The miner then:
 
 - signs itself out of your Twitch accounts, on Twitch's side too,
 - removes itself from Windows startup and deletes its shortcuts,

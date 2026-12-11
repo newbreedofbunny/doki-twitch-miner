@@ -66,7 +66,7 @@ SCAN_WORKERS = 8
 MAX_LOGIN_CHECKS = 25        # live checks per preemption pass
 
 FAR_FUTURE = datetime.max.replace(tzinfo=timezone.utc)
-STATE_ORDER = ["Mining", "Ready to claim", "Queued", "Available", "Offline", "Not started", "Not progressing",
+STATE_ORDER = ["Mining", "Ready to claim", "Queued", "Available", "Offline", "Not progressing",
                "Account not linked", "Upcoming", "Completed", "Ended"]
 
 
@@ -78,23 +78,69 @@ def fmt_minutes(minutes):
 # --------------------------------------------------------------------------
 # Streamer-drop pages (for games that publish which streamers give which drop)
 # --------------------------------------------------------------------------
-def fetch_facepunch():
-    """Rust streamer drops from twitch.facepunch.com -> [{"item", "logins", "minutes"}]."""
-    req = urllib.request.Request("https://twitch.facepunch.com/", headers={"User-Agent": WEB_USER_AGENT})
-    page = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")
-    parts = re.split(r'<div class="drop-box((?: [\w-]+)*)"\s*>', page)
+def _drop_minutes(html):
+    m = re.search(r'class="drop-time">.*?<span>\s*([\d.]+)\s*(hour|minute)', html, re.S | re.I)
+    return int(float(m.group(1)) * (60 if m.group(2).lower() == "hour" else 1)) if m else 60
+
+
+def _item_from_video(html):
+    """A team drop's box only names the team; the reward's video is named after the item
+    (locker.mp4 -> "Locker", rocket-launcher.mp4 -> "Rocket Launcher", ak47-1.mp4 -> "AK47")."""
+    m = re.search(r'<source src="[^"]*/([\w-]+)\.\w+"', html)
+    words = re.sub(r"-\d+$", "", m.group(1)).split("-") if m else []
+    return " ".join(w.upper() if len(w) <= 3 or any(ch.isdigit() for ch in w) else w.capitalize()
+                    for w in words if w)
+
+
+def _ms_to_utc(ms):
+    return datetime.fromtimestamp(int(ms) / 1000, timezone.utc)
+
+
+def parse_facepunch(page):
+    """twitch.facepunch.com -> [{"item", "logins", "minutes", "team", "start", "end"}].
+    Streamer drops: a box per reward, linking the streamer(s) who give it.
+    Team drops: one reward per team, earned by watching any streamer on the team's roster.
+    start / end: the round the drop belongs to (None if the page doesn't say)."""
+    rounds = {i: (_ms_to_utc(s), _ms_to_utc(e)) for i, s, e in re.findall(
+        r"setupCountdown\(\s*'\.campaign-(\d+)'\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", page)}
     boxes = []
-    for i in range(1, len(parts), 2):
-        body = parts[i + 1]
-        logins = list(dict.fromkeys(re.findall(
-            r'href="https://www\.twitch\.tv/([A-Za-z0-9_]+)" class="streamer-info"', body)))
-        items = re.findall(r'<span class="drop-type">\s*([^<]+?)\s*</span>', body)
-        if not logins or not items:
-            continue  # general drops link to the category, not to streamers
-        m = re.search(r'class="drop-time">.*?<span>\s*([\d.]+)\s*(hour|minute)', body, re.S | re.I)
-        minutes = int(float(m.group(1)) * (60 if m.group(2).lower() == "hour" else 1)) if m else 60
-        boxes.append({"item": unescape(items[0]), "logins": logins, "minutes": minutes})
+    for section in re.split(r'<div class="section(?=[\s"])', page)[1:]:
+        m = re.search(r"\bcampaign-(\d+)\b", section[:section.find(">")])
+        start, end = rounds.get(m.group(1), (None, None)) if m else (None, None)
+        parts = re.split(r'<div class="drop-box((?: [\w-]+)*)"\s*>', section)
+        for i in range(1, len(parts), 2):
+            body = parts[i + 1]
+            logins = list(dict.fromkeys(re.findall(
+                r'href="https://www\.twitch\.tv/([A-Za-z0-9_]+)" class="streamer-info"', body)))
+            items = re.findall(r'<span class="drop-type">\s*([^<]+?)\s*</span>', body)
+            if logins and items:  # general drops link to the category, team drops to a single member
+                boxes.append({"item": unescape(items[0]), "logins": logins, "minutes": _drop_minutes(body),
+                              "team": False, "start": start, "end": end})
+        for team in re.split(r'<div class="section-header team-header"\s*>', section)[1:]:
+            title = re.search(r'<h1 class="title">\s*([^<]+?)\s*</h1>', team)
+            roster = list(dict.fromkeys(re.findall(
+                r'<a href="https://www\.twitch\.tv/([A-Za-z0-9_]+)" class="tag\b', team)))
+            if not title or not roster:
+                continue
+            name = unescape(title.group(1))
+            item = _item_from_video(team)
+            boxes.append({"item": f"{name} {item}" if item else name, "logins": roster,
+                          "minutes": _drop_minutes(team), "team": True, "start": start, "end": end})
     return boxes
+
+
+def fetch_facepunch():
+    """Rust streamer and team drops from twitch.facepunch.com (see parse_facepunch)."""
+    req = urllib.request.Request("https://twitch.facepunch.com/", headers={"User-Agent": WEB_USER_AGENT})
+    return parse_facepunch(urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace"))
+
+
+def same_streamers(a, b):
+    """Do two streamer lists describe the same drop? Most of the longer list must be shared, so a team
+    drop (15 streamers) isn't mistaken for one member's own streamer drop, or the other way round."""
+    a, b = {x.lower() for x in a}, {x.lower() for x in b}
+    shared = len(a & b)
+    return shared > 0 and 2 * shared >= max(len(a), len(b))
 
 
 STREAMER_PAGES = {"rust": fetch_facepunch}  # game slug -> fetcher
@@ -179,7 +225,6 @@ class Campaign:
         self.general = None      # True: any stream of the game; False: specific streamers only
         self.kind_rank = 0       # how sure we are about `general` (2 = told by Twitch / game page)
         self.placeholder = False # known from a streamer-drop page, not seen on Twitch yet
-        self.not_started = False # placeholder whose streamer is live without the drop on Twitch
         allow = data.get("allow")
         if isinstance(allow, dict):
             channels = allow.get("channels")
@@ -252,7 +297,7 @@ class Campaign:
 
     @property
     def earnable(self):
-        return self.linked and self.active and bool(self.remaining) and not self.not_started
+        return self.linked and self.active and bool(self.remaining)
 
     @property
     def ready(self):
@@ -260,16 +305,20 @@ class Campaign:
         return [d for d in self.drops if d.earned]
 
 
-def placeholder_campaign(item, logins, minutes, game_id, slug, game_name):
+def placeholder_campaign(box, game_id, slug, game_name):
+    """A drop from a streamer-drop page that Twitch hasn't shown us yet (box: see parse_facepunch)."""
+    item = box["item"]
     pid = "fp:" + slugify(item)
     camp = Campaign({
-        "id": pid, "name": f"{item} (streamer drop)", "game": {"id": game_id},
-        "timeBasedDrops": [{"id": pid, "name": item, "requiredMinutesWatched": minutes,
+        "id": pid, "name": f"{item} ({'team' if box.get('team') else 'streamer'} drop)", "game": {"id": game_id},
+        "startAt": box["start"].isoformat() if box.get("start") else None,
+        "endAt": box["end"].isoformat() if box.get("end") else None,
+        "timeBasedDrops": [{"id": pid, "name": item, "requiredMinutesWatched": box["minutes"],
                             "benefitEdges": [{"benefit": {"name": item}}]}],
     }, slug=slug, game_name=game_name)
     camp.placeholder = True
     camp.set_kind(False, 2)
-    camp.add_logins(logins)
+    camp.add_logins(box["logins"])
     return camp
 
 
@@ -535,9 +584,8 @@ class Discovery:
                 except TwitchError:
                     pass
             for box in boxes:
-                logins = {l.lower() for l in box["logins"]}
                 matches = [c for c in game_camps if c.general is not True
-                           and logins & {l.lower() for l in c.streamer_logins}]
+                           and same_streamers(box["logins"], c.streamer_logins)]
                 if matches:
                     for camp in matches:
                         camp.set_kind(False, 2)
@@ -545,13 +593,14 @@ class Discovery:
                         self.remember(camp)
                     self.rewrite_queue("fp:" + slugify(box["item"]), matches[0])
                 else:
-                    ph = placeholder_campaign(box["item"], box["logins"], box["minutes"],
-                                              game_id, slug, game_name)
+                    ph = placeholder_campaign(box, game_id, slug, game_name)
                     found.setdefault(ph.id, ph)
 
     def _refresh_live(self, found, deep, client):
         """Live-check streamer drops' channels the scan didn't see, attach live channels,
-        and turn page-only placeholders into real Twitch campaigns where possible."""
+        and turn page-only placeholders into real Twitch campaigns where Twitch lists them on the channel.
+        Team drops never are: those placeholders are mined as they are, and swapped for the real campaign
+        once watching makes it show up in the inventory (CampaignStore.swap_placeholders)."""
         by_login = {}
         for camp in found.values():
             for ch in camp.channels:
@@ -578,9 +627,7 @@ class Discovery:
                     and (not camp.game_id or by_login[l.lower()]["game_id"] == camp.game_id)]
             if not live:
                 continue
-            if camp.placeholder:
-                if not self.resolve_placeholder(client, camp, live[0], found):
-                    camp.not_started = True  # streamer is live but Twitch has no drop for them yet
+            if camp.placeholder and self.resolve_placeholder(client, camp, live[0], found):
                 continue
             for ch in live:
                 camp.add_channel(ch)
@@ -607,6 +654,9 @@ class Discovery:
                 camp = campaigns.get(raw["id"]) or Campaign(raw, slug=ph.slug, game_name=ph.game_name)
                 if camp.general is True or not camp.watchable:
                     continue
+                if camp.kind_rank >= 2 and camp.known_logins and not same_streamers(camp.known_logins,
+                                                                                     ph.known_logins):
+                    continue  # another drop of this streamer's (e.g. their own drop vs their team's)
                 reals.append(camp)
             if not reals:
                 return None
@@ -664,6 +714,7 @@ class CampaignStore:
         self.target_id = None
         self.target_drop_id = None
         self.stalled = {}            # game slug or campaign id -> time until which it's skipped
+        self.replaced = {}           # placeholder id -> id of the real campaign it turned out to be
         self.claimed_total = 0
         self._ready_noted = set()    # drops we've already said are waiting to be claimed
 
@@ -684,7 +735,7 @@ class CampaignStore:
         with self.lock:
             linked = any(d.current > 0 or d.claimed for c in self.campaigns.values()
                          if c.slug == camp.slug for d in c.drops)
-        if linked:
+        if linked or camp.placeholder:  # a page-only drop not progressing says nothing about the game
             self.stalled[camp.id] = time.time() + STALL_RETRY_CAMPAIGN
             return "campaign"
         self.stalled[camp.slug] = time.time() + STALL_RETRY_GAME
@@ -742,6 +793,38 @@ class CampaignStore:
         with self.lock:
             return self.discovery.resolve_placeholder(self.client, ph, channel, self.campaigns)
 
+    def current(self, camp):
+        """This account's latest copy of `camp` - the real campaign if `camp` was a placeholder since swapped."""
+        with self.lock:
+            cid = camp.id
+            while cid in self.replaced:
+                cid = self.replaced[cid]
+            return self.campaigns.get(cid) or camp
+
+    def swap_placeholders(self):
+        """Replace page-only drops with the Twitch campaigns they turned out to be. Twitch doesn't list team
+        drops on the team's channels, but a few minutes of watching one puts its campaign (with the team's
+        channel list) in the inventory."""
+        with self.lock:
+            reals = [c for c in self.campaigns.values() if not c.placeholder and c.general is False
+                     and c.kind_rank >= 2 and c.known_logins]
+            for ph in [c for c in self.campaigns.values() if c.placeholder]:
+                real = next((c for c in reals if c.game_id == ph.game_id
+                             and same_streamers(c.known_logins, ph.known_logins)), None)
+                if not real:
+                    continue
+                del self.campaigns[ph.id]
+                self.replaced[ph.id] = real.id
+                real.add_logins(ph.known_logins)
+                for ch in ph.channels:
+                    real.add_channel(ch)
+                if self.target_id == ph.id:
+                    self.target_id = real.id
+                    self.target_drop_id = next((d.id for d in real.drops if d.minable), None)
+                self.discovery.remember(real)
+                self.discovery.rewrite_queue(ph.drops[0].id, real)
+                self.emit("log", f"{ph.drops[0].rewards}: Twitch now shows it as '{real.name}'")
+
     # -- Inventory -------------------------------------------------------------
     def sync_inventory(self):
         """Claim every finished drop (if auto-claim is on for this account), then merge progress
@@ -775,6 +858,7 @@ class CampaignStore:
                     self.campaigns[inv_camp.id] = inv_camp  # in progress but not seen on a channel now
                     self.discovery.remember(inv_camp)  # so other accounts and later scans know it too
             apply_inventory(self.campaigns.values(), inventory)
+            self.swap_placeholders()
         self.publish()
 
     def _claim(self, drop, game_name, manual=False):
@@ -821,8 +905,6 @@ class CampaignStore:
             return "Upcoming" if c.start and c.start > utcnow() else "Ended"
         if not c.remaining:
             return "Ready to claim" if c.ready else "Completed"
-        if c.not_started:
-            return "Not started"
         if self.is_stalled(c):
             return "Not progressing"
         if not self.has_live_channel(c):
@@ -876,8 +958,6 @@ class CampaignStore:
                     status = "Expired"
                 elif not camp.linked:
                     status = "Not linked"
-                elif camp.not_started:
-                    status = "Not started"
                 else:
                     status = "Live" if self.has_live_channel(camp) else "Offline"
                 logins = camp.streamer_logins[:3] if camp and camp.general is False else e.get("logins", [])
@@ -992,12 +1072,15 @@ class Miner:
                 continue
             if camp.placeholder:
                 real = self.store.resolve_placeholder(camp, channel)
-                if not real or not real.earnable:
-                    # Streamer is live but their stream doesn't carry the drop (yet).
+                if real and not real.earnable:
                     self.cooldown[camp.id] = time.time() + 600
                     continue
-                camp = real
-                drop = next((d for d in real.drops if d.minable), None)
+                if real:
+                    camp = real
+                    drop = next((d for d in real.drops if d.minable), None)
+                # Otherwise Twitch doesn't list the drop on the channel (it never lists team drops): watch it
+                # anyway. Its campaign shows up in the inventory within minutes and replaces the placeholder;
+                # if it doesn't, the stall check in watch() skips it for an hour.
             return camp, drop, channel
         return None, None, None
 
@@ -1159,16 +1242,23 @@ class Miner:
                 tick += 1
                 if tick % INVENTORY_EVERY == 0:
                     self.store.sync_inventory()
-                    camp = self.store.campaigns.get(camp.id) or camp
-                    if drop is not None:
-                        drop = next((d for d in camp.drops if d.id == drop.id), drop)
+                    latest = self.store.current(camp)
+                    if drop is not None and latest.id != camp.id:  # a placeholder swapped for the real campaign
+                        drop = next((d for d in latest.drops if d.minable), None)
+                    elif drop is not None:
+                        drop = next((d for d in latest.drops if d.id == drop.id), drop)
+                    camp = latest
                     if any((d.current, d.claimed) != baseline.get(d.id, (0, False)) for d in camp.drops):
                         progress_seen = True
                 self._progress(camp, ch, drop, session_drop)
 
                 # Only blame the campaign when our own watch reports are getting through.
                 if not progress_seen and tick >= STALL_TICKS and fails == 0 and not self.banner_state:
-                    if self.store.mark_stalled(camp) == "campaign":
+                    if camp.placeholder:
+                        self.store.mark_stalled(camp)
+                        self.log(f"Twitch hasn't counted any watch time for {camp.name} after {STALL_TICKS} "
+                                 "minutes - it may not have started yet. Trying again in an hour.")
+                    elif self.store.mark_stalled(camp) == "campaign":
                         self.log(f"No progress on '{camp.name}' after {STALL_TICKS} minutes - skipping this "
                                  "campaign for an hour (other campaigns keep mining).")
                     else:
