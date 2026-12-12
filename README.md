@@ -15,6 +15,8 @@ background (no video is downloaded). It can mine on several Twitch accounts at o
 - **Drop queue**: pick exactly which drops to mine, in order. Drag to reorder, or right-click
   a drop to *Move to position* / *Swap with*. If the channels for the top drop are offline,
   the miner moves down the queue, and switches back as soon as a higher one comes online.
+- **Games without drops yet**: add any game from a Twitch search, and it's mined as soon as a
+  campaign for it starts (checked with every rescan, every 10 minutes by default).
 - **Streamer drops first**: channel-specific drops (e.g. Rust's streamer drops) are mined
   before general drops. General drops keep progressing on streamer channels anyway.
 - **Rust streamer and team drops** are read from [twitch.facepunch.com](https://twitch.facepunch.com/),
@@ -49,7 +51,11 @@ background (no video is downloaded). It can mine on several Twitch accounts at o
    shown in the app. Repeat to add more accounts.
 2. Open **Campaigns** and either
    - click **+ Queue** on the drops you want (the order is the mining order), or
-   - tick **Mine game** to mine all of a game's campaigns.
+   - tick **Mine game** to mine all of a game's campaigns, or
+   - click **Add game...** on the **Games** tab to add any game, even one with no drops right now. It's
+     mined as soon as one of its campaigns starts, so you won't miss it. Drops run on one specific game,
+     so for a series pick the one that gets them (e.g. *Call of Duty: Warzone*, not *Call of Duty*,
+     which on Twitch is the 2003 game). The search lists the most-watched games first.
 3. Click **Start mining**. Progress bars fill up, and drops are claimed automatically.
 
 Make sure each game's account is linked on

@@ -384,6 +384,151 @@ class Session:
 
 
 # --------------------------------------------------------------------------
+# Games tab > Add game...
+# --------------------------------------------------------------------------
+class AddGameDialog:
+    """Search Twitch for any game - with or without drops right now - and add it to the Games list, so it's
+    mined as soon as one of its campaigns starts."""
+
+    SEARCH_DELAY_MS = 400  # wait for a pause in typing before searching
+
+    def __init__(self, app):
+        self.app = app
+        self.results = []
+        self.seq = 0            # numbers searches, so a slow answer to an old search is ignored
+        self._pending = None
+        p = app.p
+        self.top = top = tk.Toplevel(app)
+        top.withdraw()
+        top.title("Add a game")
+        top.transient(app)
+        top.resizable(False, False)
+        top.configure(bg=p["panel"])
+        body = ttk.Frame(top, padding=18)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Add a game", style="PanelTitle.TLabel").pack(anchor="w")
+        ttk.Label(body, text="Search Twitch for any game, even one without drops right now. It's mined as soon as "
+                             "one of its campaigns starts, so you can't miss it.",
+                  style="Muted.TLabel", wraplength=480, justify="left").pack(anchor="w", pady=(4, 10))
+        row = ttk.Frame(body)
+        row.pack(fill="x")
+        self.query_var = tk.StringVar()
+        self.entry = ttk.Entry(row, textvariable=self.query_var, font=app.fonts["body"])
+        self.entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(row, text="Search", command=self.search_now).pack(side="left", padx=(8, 0))
+        self.listbox = tk.Listbox(body, height=10, width=60, activestyle="none", exportselection=False,
+                                  relief="flat", bd=0, highlightthickness=1, font=app.fonts["body"],
+                                  bg=p["field"], fg=p["fg"], selectbackground=p["accent"], selectforeground="#ffffff",
+                                  highlightbackground=p["panel_border"], highlightcolor=p["accent"])
+        self.listbox.pack(fill="both", expand=True, pady=(10, 6))
+        self.status_var = tk.StringVar(value="Type a game's name, e.g. Call of Duty.")
+        ttk.Label(body, textvariable=self.status_var, style="Muted.TLabel", wraplength=480,
+                  justify="left").pack(anchor="w")
+        btns = ttk.Frame(body)
+        btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(btns, text="Close", command=self.close).pack(side="right")
+        self.add_btn = ttk.Button(btns, text="Add to my games", command=self.add)
+        self.add_btn.pack(side="right", padx=(0, 8))
+
+        self.query_var.trace_add("write", lambda *_: self._schedule_search())
+        self.entry.bind("<Return>", lambda e: self.search_now())
+        self.listbox.bind("<Double-Button-1>", lambda e: self.add())
+        self.listbox.bind("<Return>", lambda e: self.add())
+        top.bind("<Escape>", lambda e: self.close())
+        top.protocol("WM_DELETE_WINDOW", self.close)
+
+        top.update_idletasks()  # centre it over the main window
+        x = app.winfo_rootx() + (app.winfo_width() - top.winfo_reqwidth()) // 2
+        y = app.winfo_rooty() + (app.winfo_height() - top.winfo_reqheight()) // 3
+        top.geometry(f"+{max(0, x)}+{max(0, y)}")
+        top.deiconify()
+        set_titlebar_dark(top, bool(app.settings.get("dark_mode")))
+        top.geometry("")  # that pins the size; let the window grow when the hint below the list wraps
+        self.entry.focus_set()
+
+    def alive(self):
+        try:
+            return bool(self.top.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def close(self):
+        if self._pending:
+            self.top.after_cancel(self._pending)
+        self.top.destroy()
+        self.app.add_dialog = None
+
+    def _schedule_search(self):
+        if self._pending:
+            self.top.after_cancel(self._pending)
+        self._pending = self.top.after(self.SEARCH_DELAY_MS, self.search_now)
+
+    def search_now(self):
+        if self._pending:
+            self.top.after_cancel(self._pending)
+        self._pending = None
+        query = self.query_var.get().strip()
+        self.seq += 1
+        if len(query) < 2:
+            self.results = []
+            self.listbox.delete(0, "end")
+            self.status_var.set("Type a game's name, e.g. Call of Duty.")
+            return
+        self.status_var.set(f"Searching Twitch for \"{query}\"...")
+        seq, app = self.seq, self.app
+
+        def run():
+            try:
+                found = TwitchClient(app.settings, app.accounts.device_id).search_games(query)
+                app.emit("game_search", seq, query, found, None)
+            except TwitchError as e:
+                app.emit("game_search", seq, query, [], str(e))
+        app._bg(run)
+
+    def show_results(self, seq, query, found, error):
+        if seq != self.seq:
+            return  # the user has typed more since
+        if error:
+            self.status_var.set(f"Couldn't search Twitch: {error}")
+            return
+        # Most watched first: for a series that's usually the current game, the one that gets drops (on Twitch,
+        # plain "Call of Duty" is the 2003 game).
+        self.results = sorted(found, key=lambda g: -g["viewers"])
+        self._fill()
+        if self.results:
+            self.listbox.selection_set(0)
+            self.status_var.set("Pick a game and click \"Add to my games\" (or double-click it). Drops run on one "
+                                "specific game, so for a series pick the one that gets them, usually the newest.")
+        else:
+            self.status_var.set(f"No game on Twitch matches \"{query}\".")
+
+    def _fill(self):
+        picked = set(self.app.discovery.selected_slugs())
+        self.listbox.delete(0, "end")
+        for g in self.results:
+            notes = [f"{g['viewers']:,} watching"]
+            if g["slug"] in picked:
+                notes.append("♥ in your games")
+            elif self.app.store and self.app.game_status(g["slug"]) != "waiting for drops":
+                notes.append("drops live now")
+            self.listbox.insert("end", f"  {g['name']}   ·   " + "   ·   ".join(notes))
+
+    def add(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            self.status_var.set("Pick a game from the list first.")
+            return
+        g = self.results[sel[0]]
+        if self.app.add_game(g["slug"], g["name"]):
+            self.status_var.set(f"Added {g['name']} ♥  It's mined as soon as it has drops. Add another, "
+                                "or close this window.")
+        else:
+            self.status_var.set(f"{g['name']} is already in your games.")
+        self._fill()
+        self.listbox.selection_set(sel[0])
+
+
+# --------------------------------------------------------------------------
 # Main window
 # --------------------------------------------------------------------------
 class App(tk.Tk):
@@ -417,6 +562,8 @@ class App(tk.Tk):
         self._mem_warned = False
         self.cards = {}
         self.card_order = []
+        self.slug_states = {}        # game slug -> states of its campaigns (viewed account), for the Games list
+        self.add_dialog = None       # the open "Add a game" window, if any
         self.game_vars = {}
         self.queue_rows = []
         self.tk_widgets = []         # plain tk widgets that need manual recoloring
@@ -673,14 +820,15 @@ class App(tk.Tk):
 
         gtab = ttk.Frame(side, style="Panel.TFrame", padding=12)
         side.add(gtab, text="Games")
-        ttk.Label(gtab, text="Tick \"Mine game\" on a campaign to add its\ngame. Mined after the drop queue, "
-                             "top first.", style="Muted.TLabel", justify="left").pack(anchor="w")
+        ttk.Label(gtab, text="Mined after the drop queue, top first. Add any\ngame (even one without drops yet), or "
+                             "tick \"Mine game\".", style="Muted.TLabel", justify="left").pack(anchor="w")
         self.prio_list = tk.Listbox(gtab, height=6, width=44, activestyle="none", exportselection=False,
                                     relief="flat", bd=0, highlightthickness=1, font=self.fonts["body"])
         self.prio_list.pack(fill="both", expand=True, pady=8)
         self.tk_widgets.append((self.prio_list, "listbox"))
         btns = ttk.Frame(gtab)
         btns.pack(fill="x")
+        ttk.Button(btns, text="Add game...", command=self.on_add_game_dialog).pack(side="left", padx=(0, 8))
         ttk.Button(btns, text="▲", width=3, command=lambda: self.on_move_game(-1)).pack(side="left")
         ttk.Button(btns, text="▼", width=3, command=lambda: self.on_move_game(1)).pack(side="left", padx=4)
         ttk.Button(btns, text="Remove", command=self.on_remove_prio).pack(side="left")
@@ -1130,6 +1278,11 @@ class App(tk.Tk):
             for c in cards:
                 self.cards[c["id"]].update(c)
         self.card_order = ids
+        self.slug_states = {}
+        for c in cards:
+            self.slug_states.setdefault(c["slug"], set()).add(c["state"])
+        sel = self.prio_list.curselection()
+        self._refresh_prio_list(sel[0] if sel else None)
         selected = set(self.discovery.selected_slugs())
         for slug, var in self.game_vars.items():
             var.set(slug in selected)
@@ -1562,6 +1715,8 @@ class App(tk.Tk):
             card.frame.destroy()
         self.cards_canvas.delete("card")
         self.cards, self.card_order = {}, []
+        self.slug_states = {}
+        self._refresh_prio_list()
         self.scan_info_var.set("")
         self.apply_filter()
 
@@ -1641,10 +1796,22 @@ class App(tk.Tk):
         if widget is canvas and canvas.content_height > canvas.winfo_height():
             canvas.yview_scroll(int(-event.delta / 120), "units")
 
+    LIVE_STATES = {"Queued", "Available", "Offline", "Not progressing", "Ready to claim", "Account not linked"}
+
+    def game_status(self, slug):
+        """How a game in the Games list is doing: mining it, it has drops, or it's waiting for some."""
+        states = self.slug_states.get(slug, set())
+        if "Mining" in states:
+            return "mining now"
+        if states & self.LIVE_STATES:
+            return "drops live"
+        return "waiting for drops"
+
     def _refresh_prio_list(self, select=None):
         self.prio_list.delete(0, "end")
         for i, game in enumerate(self.settings["priority_games"], 1):
-            self.prio_list.insert("end", f"  {i}.  {game}")
+            status = self.game_status(game_slug(self.settings, game)) if self.store else ""
+            self.prio_list.insert("end", f"  {i}.  {game}" + (f"   · {status}" if status else ""))
         if select is not None and 0 <= select < self.prio_list.size():
             self.prio_list.selection_set(select)
 
@@ -1664,6 +1831,43 @@ class App(tk.Tk):
         else:
             self.log(f"No longer mining {game_name}")
         self._save_priority(games)
+
+    def on_add_game_dialog(self):
+        if self.add_dialog and self.add_dialog.alive():
+            self.add_dialog.top.lift()
+            self.add_dialog.entry.focus_set()
+            return
+        self.add_dialog = AddGameDialog(self)
+
+    def _ui_game_search(self, seq, query, found, error):
+        if self.add_dialog and self.add_dialog.alive():
+            self.add_dialog.show_results(seq, query, found, error)
+
+    def add_game(self, slug, name):
+        """Add a Twitch game to the Games list. It's scanned with every rescan, so it's mined as soon as one
+        of its campaigns starts. False if it's already in the list."""
+        if slug in self.discovery.selected_slugs():
+            return False
+        self.settings.setdefault("game_slugs", {})[name] = slug
+        games = [g for g in self.settings["priority_games"] if g != name] + [name]
+        if slug in self.game_vars:
+            self.game_vars[slug].set(True)
+        self.log(f"Added {name} to your games (priority {len(games)}) - it's mined as soon as it has drops")
+        self._save_priority(games, len(games) - 1)
+        for s in self.sessions:
+            if s.state == "ready":
+                self._bg(self._scan_new_game, s, slug)
+        return True
+
+    def _scan_new_game(self, s, slug):
+        """A just-added game may have drops already: look now rather than at the next rescan."""
+        try:
+            s.store.rescan_game(slug)
+        except TwitchError:
+            return  # the next rescan tries again
+        s.store.publish()
+        if s.miner:
+            s.miner.wake.set()
 
     def on_move_game(self, delta):
         sel = self.prio_list.curselection()

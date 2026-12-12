@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 # Settings. Twitch changes the GQL hashes from time to time; if requests start
 # failing with "PersistedQueryNotFound", update them in settings.json.
 # --------------------------------------------------------------------------
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10"
 
 DEFAULTS = {
     "client_id": "ue6666qo983tsx6so1t0vnawi233wa",  # Twitch Android TV app (supports device login)
@@ -66,7 +66,9 @@ TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 VALIDATE_URL = "https://id.twitch.tv/oauth2/validate"
 REVOKE_URL = "https://id.twitch.tv/oauth2/revoke"
 DROPS_PAGE_URL = "https://www.twitch.tv/drops/campaigns"
-SPADE_PATTERN = r'"spade_?url": ?"(https://[.\w\-/]+)"'
+SEARCH_GAMES_QUERY = ("query SearchCategories($query: String!, $first: Int) { searchCategories(query: $query, "
+                      "first: $first) { edges { node { id name displayName slug viewersCount } } } }")
+SPADE_PATTERN =r'"spade_?url": ?"(https://[.\w\-/]+)"'
 SETTINGS_JS_PATTERN = r'src="(https://[\w.]+/config/settings\.[0-9a-f]{32}\.js)"'
 
 APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "TwitchDropClaimer")
@@ -359,11 +361,13 @@ class TwitchClient:
 
     # -- GQL ---------------------------------------------------------------
     def gql(self, op_name, variables, retry=True):
-        payload = {
+        return self._post_gql(op_name, {
             "operationName": op_name,
             "variables": variables,
             "extensions": {"persistedQuery": {"version": 1, "sha256Hash": self.s["hashes"][op_name]}},
-        }
+        }, retry)
+
+    def _post_gql(self, op_name, payload, retry):
         headers = {"Client-Session-Id": self.session_id}
         if self.token:
             headers["Authorization"] = f"OAuth {self.token}"
@@ -378,6 +382,20 @@ class TwitchClient:
                 msgs += f" (update the hash for {op_name} in {SETTINGS_FILE})"
             raise TwitchError(f"GQL {op_name} error: {msgs}")
         return data.get("data") or {}
+
+    def search_games(self, query, limit=15):
+        """Twitch categories (games) matching `query`, whether or not they have drops right now ->
+        [{"id", "name", "slug", "viewers"}], in Twitch's order. Works without logging in."""
+        data = self._post_gql("SearchCategories", {"query": SEARCH_GAMES_QUERY,
+                                                   "variables": {"query": query, "first": limit}}, retry=True)
+        games = []
+        for edge in (data.get("searchCategories") or {}).get("edges") or []:
+            node = edge.get("node") or {}
+            if node.get("slug"):
+                games.append({"id": str(node.get("id") or ""), "slug": node["slug"],
+                              "name": node.get("displayName") or node.get("name") or node["slug"],
+                              "viewers": int(node.get("viewersCount") or 0)})
+        return games
 
     def get_inventory(self):
         data = self.gql("Inventory", {"fetchRewardCampaigns": False})
