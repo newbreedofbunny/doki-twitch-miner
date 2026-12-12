@@ -30,7 +30,10 @@ background (no video is downloaded). It can mine on several Twitch accounts at o
 - **Picks up new campaigns by itself**: Twitch is rescanned regularly, and newly started
   campaigns for your games are mined automatically.
 - **Two themes**: *Doki Doki* (pink polka dots) and *Just Monika* (her starry space room).
-- **Optional start with Windows**, minimized, mining straight away.
+- **Runs in the tray**: minimize it and the window hides behind an icon by the clock while it keeps
+  mining. Point at the icon to see the progress, click it to open the window, or right-click it to
+  stop mining or quit. See [Running in the background](#running-in-the-background).
+- **Optional start with Windows**, hidden in the tray, mining straight away.
 - **Updates itself**: **Settings → Check for updates** installs the latest release in a few seconds.
 
 ![Campaigns page with the drop queue](docs/screenshot-campaigns.png)
@@ -62,6 +65,17 @@ Make sure each game's account is linked on
 [twitch.tv/drops/campaigns](https://www.twitch.tv/drops/campaigns), or Twitch won't count any progress.
 
 ![Just Monika theme](docs/screenshot-just-monika.png)
+
+## Running in the background
+
+Minimize the window and it hides in the **tray** (the icons by the clock). Mining, claiming and rescans carry on.
+
+- **Can't see the icon?** Windows 11 puts new ones behind the **^** arrow by the clock. Drag it onto the taskbar
+  to keep it in view. Starting the miner again also opens the window.
+- **Click** the icon to open the window. **Right-click** it to start or stop mining, or to quit.
+- The window's **X** quits the miner. To make it hide in the tray instead, or to go back to minimizing to the
+  taskbar, use the two tray options in **Settings → Startup and tray**.
+- With **Start minimized when opened at Windows startup** ticked, it starts straight in the tray.
 
 ## Troubleshooting
 
@@ -99,7 +113,7 @@ Quick checks in PowerShell: `Resolve-DnsName usher.ttvnw.net` (fails = DNS block
 ## Updating
 
 Open **Settings** and click **Check for updates** (top right). If there's a newer release, the miner shows
-what's new. Say yes and it:
+what's new. Say yes and it updates itself, with nothing to download or open on GitHub. It:
 
 - downloads the new `DokiTwitchMiner.exe` from this repo's releases and checks it against the SHA-256
   checksum GitHub publishes for it,
@@ -110,9 +124,13 @@ Your settings, logins and drop queue are kept. If the old file can't be replaced
 blocked it), the old version opens again and says so. If the miner sits in a folder Windows won't let it
 write to (like `Program Files`), move it somewhere of your own, such as your Desktop.
 
+**Running from source?** The same button updates the folder and reopens the miner (since v1.0.11). If the folder
+is a Git checkout, it's fast-forwarded to the release with Git, which refuses if that would overwrite changes of
+your own. Otherwise the release's files are copied over the old ones.
+
 **Versions before v1.0.9** don't have the button: update those once by hand. Close the miner, download the new
-`DokiTwitchMiner.exe` from [Releases](../../releases) and put it in place of the old file. If you run it from
-source, update the folder instead (e.g. `git pull`).
+`DokiTwitchMiner.exe` from [Releases](../../releases) and put it in place of the old file. Source folders older
+than v1.0.11 also need updating by hand once (e.g. `git pull`).
 
 ## Uninstall
 

@@ -28,6 +28,7 @@ from twitch_api import (
     game_slug, load_settings, save_json,
 )
 from miner import CACHE_FILE, CampaignStore, Discovery, Miner, fmt_minutes
+import tray
 import updater
 from doki_theme import (
     ASSETS, MASCOT_H, MASCOT_W, PALETTES, DotCanvas, MenuButton, Sidebar, download_fonts, load_private_fonts,
@@ -59,14 +60,16 @@ MEM_WARN_MB, MEM_QUIT_MB = 1024, 3072           # normal use is ~50 MB
 # --------------------------------------------------------------------------
 # Windows helpers
 # --------------------------------------------------------------------------
+def windowless_python():
+    """The Python running this, in its variant without a console window."""
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return pythonw if os.path.exists(pythonw) else sys.executable
+
+
 def startup_command():
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}" --autostart'
-    exe = sys.executable
-    pythonw = os.path.join(os.path.dirname(exe), "pythonw.exe")
-    if os.path.exists(pythonw):
-        exe = pythonw
-    return f'"{exe}" "{os.path.abspath(__file__)}" --autostart'
+    return f'"{windowless_python()}" "{os.path.abspath(__file__)}" --autostart'
 
 
 def get_run_on_startup():
@@ -158,7 +161,9 @@ def already_running():
 
 
 def focus_existing_window():
-    """Bring the already-open app window to the front."""
+    """Bring the already-open app window to the front, out of the tray if that's where it is."""
+    if tray.open_running_copy():
+        return
     try:
         import ctypes
         from ctypes import wintypes
@@ -564,6 +569,9 @@ class App(tk.Tk):
         self.card_order = []
         self.slug_states = {}        # game slug -> states of its campaigns (viewed account), for the Games list
         self.add_dialog = None       # the open "Add a game" window, if any
+        self.tray = None             # tray icon, made the first time the window is hidden
+        self._tray_retry = None      # timer, while Windows isn't taking the tray icon
+        self._notices = []           # messages that came while hidden, shown when the window opens
         self.game_vars = {}
         self.queue_rows = []
         self.tk_widgets = []         # plain tk widgets that need manual recoloring
@@ -594,7 +602,8 @@ class App(tk.Tk):
         self._build_ui()
         self.apply_theme()
 
-        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.protocol("WM_DELETE_WINDOW", self.on_window_close)
+        self.bind("<Unmap>", self._on_unmap, add="+")
         self.bind_all("<MouseWheel>", self._on_wheel, add="+")
         self.after(100, self._process_events)
         self.after(60_000, self._idle_rescan)
@@ -602,7 +611,10 @@ class App(tk.Tk):
         self._file_log(f"Started v{APP_VERSION} ({'exe' if getattr(sys, 'frozen', False) else 'source'}), "
                        f"Python {sys.version.split()[0]}, {len(self.accounts.accounts)} account(s)")
         if autostart and self.settings.get("start_minimized"):
-            self.iconify()
+            if self._tray_setting("minimize_to_tray"):
+                self.hide_to_tray()
+            else:
+                self.iconify()
         self.after(150, self._restore_account)
         self._after_update(args)
         if missing_fonts():
@@ -856,7 +868,7 @@ class App(tk.Tk):
         ttk.Radiobutton(look, text="Just Monika  -  dark, Monika's starry space room", value="monika",
                         variable=self.theme_var, command=self.on_theme_changed).pack(anchor="w", pady=2)
 
-        outer, start = self.panel(pg, "Startup")
+        outer, start = self.panel(pg, "Startup and tray")
         outer.grid(row=1, column=0, sticky="ew", padx=(PAD, 0), pady=(0, 10))
         self.startup_var = tk.BooleanVar(value=get_run_on_startup())
         ttk.Checkbutton(start, text="Open Twitch Drop Miner when Windows starts",
@@ -867,6 +879,12 @@ class App(tk.Tk):
         self.automine_var = tk.BooleanVar(value=bool(self.settings.get("auto_mine_on_launch")))
         ttk.Checkbutton(start, text="Start mining automatically when the app opens",
                         variable=self.automine_var, command=self.on_setting_changed).pack(anchor="w", pady=2)
+        self.min_tray_var = tk.BooleanVar(value=bool(self.settings.get("minimize_to_tray")))
+        ttk.Checkbutton(start, text="Minimizing hides it in the tray (by the clock), where it keeps mining",
+                        variable=self.min_tray_var, command=self.on_setting_changed).pack(anchor="w", pady=2)
+        self.close_tray_var = tk.BooleanVar(value=bool(self.settings.get("close_to_tray")))
+        ttk.Checkbutton(start, text="Closing the window (X) hides it in the tray too, instead of quitting",
+                        variable=self.close_tray_var, command=self.on_setting_changed).pack(anchor="w", pady=2)
 
         outer, mine = self.panel(pg, "Mining")
         outer.grid(row=2, column=0, sticky="ew", padx=(PAD, 0), pady=(0, 10))
@@ -1327,8 +1345,11 @@ class App(tk.Tk):
         self._remove_session(s)
         if login:
             self.accounts.remove(login)
-            messagebox.showwarning("Twitch login expired",
-                                   f"The login for {login} expired or was revoked.\nUse \"Add account\" to log in again.")
+            self._notice("Twitch login expired",
+                         f"The login for {login} expired or was revoked.\nUse \"Add account\" to log in again.")
+
+    def _sess_blocked(self, s, info):
+        self._update_tray()
 
     def _sess_scan_done(self, s):
         s.scanning = False
@@ -1363,6 +1384,7 @@ class App(tk.Tk):
         self.clipboard_clear()
         self.clipboard_append(code)
         self.log(f"Enter code {code} at {url}")
+        self._unhide()
         messagebox.showinfo(
             "Add a Twitch account",
             f"Your browser will open {url}\n\nConfirm this code there:\n\n    {code}\n\n"
@@ -1512,6 +1534,7 @@ class App(tk.Tk):
         else:
             summary = "Waiting for an account ticked \"Mine\" to be ready..."
         self.mining_summary_var.set(summary)
+        self._update_tray()
 
     def _on_acct_click(self, event):
         """Click a row to view that account; click the Mine / Claim boxes to switch them."""
@@ -1657,6 +1680,7 @@ class App(tk.Tk):
         else:
             targets = [s for s in self.sessions if s.state == "ready" and self._mine_enabled(s)]
             if not targets:
+                self._unhide()
                 messagebox.showinfo("Start mining", "No logged-in account is ticked \"Mine\" in the Accounts table.")
                 return
             self.mining = True
@@ -2155,6 +2179,7 @@ class App(tk.Tk):
         self._bg(sign_out)
 
     def _ui_uninstall_done(self, exe, failed):
+        self._unhide()
         notes = []
         try:
             set_run_on_startup(False)
@@ -2208,29 +2233,27 @@ class App(tk.Tk):
         if not updater.is_newer(new):
             self._update_idle(f"You have v{APP_VERSION}, the latest version ♥")
             return
-        exe = program_file()
-        if not exe or not release["asset"]:
-            self._update_idle(f"v{new} is out (you have v{APP_VERSION}).")
-            why = ("This copy runs from source code, so update its folder (e.g. git pull) or switch to the .exe."
-                   if not exe else "This release can't be installed from inside the app.")
-            if messagebox.askyesno("Update available", f"Doki Twitch Miner v{new} is out (you have v{APP_VERSION})."
-                                                       f"\n\n{why}\n\nOpen the download page?"):
-                webbrowser.open(release["page"])
+        exe = program_file()  # None when running from source: then its folder is updated
+        folder = os.path.dirname(os.path.abspath(__file__))
+        if exe and not release["asset"]:
+            self._update_idle(f"v{new} is out, but its file isn't ready to download yet - try again in a few "
+                              "minutes.")
             return
+        self._unhide()
+        size = f" ({release['asset']['size'] / 2**20:.0f} MB)" if exe else ""
         notes = updater.short_notes(release["notes"])
         if not messagebox.askyesno(
                 "Update available",
                 f"Doki Twitch Miner v{new} is out (you have v{APP_VERSION}).\n\n"
                 + (f"What's new:\n{notes}\n\n" if notes else "")
-                + f"Install it now? The miner downloads it ({release['asset']['size'] / 2**20:.0f} MB), closes, "
-                  "swaps in the new version and opens again"
+                + f"Install it now? The miner downloads it{size}, closes, swaps in the new version and opens again"
                 + (", then carries on mining" if self.mining else "")
                 + ". Your settings, logins and drop queue are kept."):
             self._update_idle(f"v{new} is out - click Check for updates to install it.")
             return
         self.update_var.set(f"Downloading v{new}...")
         self.log(f"Downloading the update to v{new}...")
-        dest = exe + ".update"
+        dest = exe + ".update" if exe else None
 
         def fetch():
             shown = [-1]
@@ -2241,9 +2264,12 @@ class App(tk.Tk):
                     shown[0] = pct
                     self.emit("update_progress", new, pct)
             try:
-                updater.download(release["asset"], dest, progress, self.closing)
+                if exe:
+                    updater.download(release["asset"], dest, progress, self.closing)
+                else:
+                    updater.update_source(folder, new)
             except updater.UpdateError as e:
-                self.emit("update_failed", new, str(e), release["page"])
+                self.emit("update_failed", new, str(e))
                 return
             self.emit("update_ready", new, dest, exe)
         self._bg(fetch)
@@ -2251,24 +2277,32 @@ class App(tk.Tk):
     def _ui_update_progress(self, new, pct):
         self.update_var.set(f"Downloading v{new}... {pct}%")
 
-    def _ui_update_failed(self, new, error, page):
+    def _ui_update_failed(self, new, error):
         self._update_idle(f"Couldn't update to v{new}: {error}.")
         self.log(f"Couldn't update to v{new}: {error}")
-        if messagebox.askyesno("Update failed", f"Couldn't update to v{new}:\n{error}.\n\n"
-                                                "Open the download page to get it yourself?"):
-            webbrowser.open(page)
+        self._unhide()
+        messagebox.showwarning("Update failed", f"Couldn't update to v{new}:\n{error}.\n\n"
+                                                f"You still have v{APP_VERSION}, and it keeps working.")
 
     def _ui_update_ready(self, new, dest, exe):
-        """Downloaded and checked: close, and let the helper swap the .exe and open the new version."""
+        """Downloaded and checked: close, and let the helper open the new version (after swapping the .exe;
+        a source copy's files are already in place)."""
         try:
-            # A one-file .exe runs as two processes; both must be gone before its file can be replaced.
-            updater.schedule_install(dest, exe, [os.getpid(), os.getppid()], resume_mining=self.mining)
+            if exe:
+                # A one-file .exe runs as two processes; both must be gone before its file can be replaced.
+                updater.schedule_install(dest, exe, [os.getpid(), os.getppid()], resume_mining=self.mining)
+            else:
+                updater.schedule_restart(windowless_python(), os.path.abspath(__file__), [os.getpid()],
+                                         resume_mining=self.mining)
         except OSError as e:
+            if not exe:
+                self._update_idle(f"v{new} is installed. Quit the miner and open it again to use it.")
+                return
             try:
                 os.remove(dest)
             except OSError:
                 pass
-            self._ui_update_failed(new, f"couldn't start the installer ({e})", updater.RELEASES_PAGE)
+            self._ui_update_failed(new, f"couldn't start the installer ({e})")
             return
         self._file_log(f"Updating from v{APP_VERSION} to v{new}")
         self.on_close()
@@ -2308,6 +2342,8 @@ class App(tk.Tk):
     def on_setting_changed(self):
         self.settings["start_minimized"] = bool(self.minimized_var.get())
         self.settings["auto_mine_on_launch"] = bool(self.automine_var.get())
+        self.settings["minimize_to_tray"] = bool(self.min_tray_var.get())
+        self.settings["close_to_tray"] = bool(self.close_tray_var.get())
         self.settings["mine_unselected"] = bool(self.unselected_var.get())
         self.settings["prefer_streamer_drops"] = bool(self.prefer_var.get())
         for key, var, low in (("refresh_minutes", self.refresh_var, 2), ("scan_categories", self.cats_var, 50)):
@@ -2317,6 +2353,118 @@ class App(tk.Tk):
                 pass
         save_json(SETTINGS_FILE, self.settings)
         self._wake_miners()
+
+    # ======================================================================
+    # Tray (the window is hidden behind an icon by the clock; everything keeps running)
+    # ======================================================================
+    TRAY_RETRY_MS, TRAY_RETRIES = 2000, 15
+
+    def _tray_setting(self, key):
+        return tray.SUPPORTED and bool(self.settings.get(key))
+
+    def hidden(self):
+        return self.state() == "withdrawn"
+
+    def on_window_close(self):
+        """The window's X."""
+        if self._tray_setting("close_to_tray"):
+            self.hide_to_tray()
+        else:
+            self.on_close()
+
+    def _on_unmap(self, event):
+        """The window was minimized. (Its widgets send this event too, whenever one is hidden.)"""
+        if event.widget is self and not self._tray_retry and self._tray_setting("minimize_to_tray") \
+                and self.state() == "iconic":
+            self.hide_to_tray()
+
+    def hide_to_tray(self, tries=0):
+        """Swap the window for a tray icon. If Windows won't take the icon (right after signing in the taskbar
+        may not be ready), it's minimized normally and tried again: it must never vanish without an icon."""
+        self._tray_retry = None
+        if self.tray is None:
+            self.tray = tray.TrayIcon(os.path.join(ASSETS, "icon.ico"), self._tray_menu,
+                                      lambda key: self.emit(f"tray_{key}"))
+        if self.tray.show(self._tray_tip()):
+            self.withdraw()
+            if not self.settings.get("tray_tip_shown"):
+                self.settings["tray_tip_shown"] = True
+                save_json(SETTINGS_FILE, self.settings)
+                self.tray.notify("Twitch Drop Miner is still running",
+                                 "It keeps going here in the tray. Click the icon to open it, or right-click it to "
+                                 "stop mining or quit.")
+            return
+        if tries < self.TRAY_RETRIES:
+            self._tray_retry = self.after(self.TRAY_RETRY_MS, self._retry_tray, tries + 1)
+        if self.state() != "iconic":
+            self.iconify()
+
+    def _retry_tray(self, tries):
+        self._tray_retry = None
+        if self.state() == "iconic":  # else the user has opened it since
+            self.hide_to_tray(tries)
+
+    def show_window(self):
+        """Open the window from the tray (or the taskbar) as it was, and bring it to the front."""
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+        if self.tray:
+            self.tray.hide()
+        notices, self._notices = self._notices, []
+        for title, text in notices:
+            self.after(300, lambda t=title, m=text: messagebox.showwarning(t, m))
+
+    def _unhide(self):
+        """A dialog is about to open that needs an answer: it must not wait behind a hidden window."""
+        if self.hidden():
+            self.show_window()
+
+    def _notice(self, title, text):
+        """Tell the user something they didn't ask for: now, or if the window is hidden as a notification
+        (a dialog could go unnoticed) and again when they open it."""
+        if self.hidden() and self.tray:
+            self._notices.append((title, text))
+            self.tray.notify(title, text)
+        else:
+            messagebox.showwarning(title, text)
+
+    def _tray_menu(self):
+        return [("open", "Open Twitch Drop Miner"), ("toggle", "Stop mining" if self.mining else "Start mining"),
+                None, ("quit", "Quit")]
+
+    def _tray_tip(self):
+        """What's going on, within the 127 characters Windows shows when pointing at the icon."""
+        lines = ["Twitch Drop Miner"]
+        blocked = [info for s in self.sessions for info in (s.last.get("blocked") or (None,)) if info]
+        if blocked:
+            slower = all(isinstance(b, dict) and b.get("partial") for b in blocked)
+            lines.append("Drops are progressing slower" if slower else "Watch time isn't reaching Twitch!")
+        busy = [s for s in self.sessions if s.miner]
+        if not busy:
+            lines.append(self.mining_summary_var.get())
+        room = (127 - sum(len(line) + 1 for line in lines)) // max(1, len(busy)) - 1
+        for s in busy:
+            who = f"{s.name}: " if len(self.sessions) > 1 else ""
+            info = (s.last.get("progress") or (None,))[0]
+            drop = info and info.get("drop")
+            name, end = (drop["name"], f" {drop['cur']}/{drop['req']} min") if drop else (s.status or "Mining", "")
+            fits = max(0, room - len(who) - len(end))
+            lines.append(who + (name if len(name) <= fits else name[:max(0, fits - 3)] + "...") + end)
+        return "\n".join(lines)
+
+    def _update_tray(self):
+        if self.tray and self.tray.visible:
+            self.tray.set_tip(self._tray_tip())
+
+    def _ui_tray_open(self):
+        self.show_window()
+
+    def _ui_tray_toggle(self):
+        self.on_start_stop()
+
+    def _ui_tray_quit(self):
+        self.on_close()
 
     # ======================================================================
     # Misc
@@ -2336,6 +2484,8 @@ class App(tk.Tk):
         self._file_log("Closed")
         for s in self.sessions:
             self._stop_session(s)
+        if self.tray:
+            self.tray.close()
         self.destroy()
 
 

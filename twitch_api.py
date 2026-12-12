@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 # Settings. Twitch changes the GQL hashes from time to time; if requests start
 # failing with "PersistedQueryNotFound", update them in settings.json.
 # --------------------------------------------------------------------------
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.0.11"
 
 DEFAULTS = {
     "client_id": "ue6666qo983tsx6so1t0vnawi233wa",  # Twitch Android TV app (supports device login)
@@ -52,6 +52,9 @@ DEFAULTS = {
     "scan_categories": 300,      # how many of Twitch's top categories to check for drops
     "auto_mine_on_launch": True, # start mining as soon as the app opens (if logged in)
     "start_minimized": False,    # when launched by Windows at startup
+    "minimize_to_tray": True,    # minimizing hides the window in the tray, where it keeps mining
+    "close_to_tray": False,      # the window's X does the same instead of quitting
+    "tray_tip_shown": False,     # set once the "still running in the tray" notification has been shown
     "dark_mode": False,
 }
 
